@@ -4,6 +4,7 @@ import {
   CandlestickSeries,
   ColorType,
   HistogramSeries,
+  LineSeries,
   LineStyle,
   createChart,
   createSeriesMarkers,
@@ -116,6 +117,108 @@ function pickSpacedClusters(
   return picked;
 }
 
+interface VwapAccumState {
+  prevSessionKey: number | null;
+  prevCumPV: number;
+  prevCumVol: number;
+  lastTime: number;
+  lastSessionKey: number | null;
+  lastCumPV: number;
+  lastCumVol: number;
+}
+
+function getVwapSessionKey(tsSeconds: number, interval: ChartInterval): number {
+  if (interval === "1d") {
+    const d = new Date(tsSeconds * 1000);
+    return d.getUTCFullYear() * 12 + d.getUTCMonth();
+  }
+  return Math.floor(tsSeconds / 86400);
+}
+
+function computeVwapSeries(
+  candles: CandleBar[],
+  interval: ChartInterval
+): { points: { time: UTCTimestamp; value: number }[]; state: VwapAccumState } {
+  const points: { time: UTCTimestamp; value: number }[] = [];
+  let prevSessionKey: number | null = null;
+  let prevCumPV = 0;
+  let prevCumVol = 0;
+  let curSessionKey: number | null = null;
+  let cumPV = 0;
+  let cumVol = 0;
+  let lastTime = 0;
+
+  for (const bar of candles) {
+    prevSessionKey = curSessionKey;
+    prevCumPV = cumPV;
+    prevCumVol = cumVol;
+
+    const sk = getVwapSessionKey(bar.time, interval);
+    if (sk !== curSessionKey) {
+      curSessionKey = sk;
+      cumPV = 0;
+      cumVol = 0;
+    }
+
+    const tp = (bar.high + bar.low + bar.close) / 3;
+    const vol = Math.max(bar.volume, 0);
+    cumPV += tp * vol;
+    cumVol += vol;
+    lastTime = bar.time;
+
+    points.push({
+      time: bar.time as UTCTimestamp,
+      value: cumVol > 0 ? cumPV / cumVol : tp,
+    });
+  }
+
+  return {
+    points,
+    state: {
+      prevSessionKey,
+      prevCumPV,
+      prevCumVol,
+      lastTime,
+      lastSessionKey: curSessionKey,
+      lastCumPV: cumPV,
+      lastCumVol: cumVol,
+    },
+  };
+}
+
+function applyLiveVwap(
+  vwapSeries: ISeriesApi<"Line">,
+  bar: CandleBar,
+  interval: ChartInterval,
+  state: VwapAccumState
+) {
+  if (state.lastTime === 0 || bar.time < state.lastTime) return;
+  const sk = getVwapSessionKey(bar.time, interval);
+  const tp = (bar.high + bar.low + bar.close) / 3;
+  const vol = Math.max(bar.volume, 0);
+
+  if (bar.time > state.lastTime) {
+    state.prevSessionKey = state.lastSessionKey;
+    state.prevCumPV = state.lastCumPV;
+    state.prevCumVol = state.lastCumVol;
+    state.lastTime = bar.time;
+  }
+
+  const basePV = state.prevSessionKey === sk ? state.prevCumPV : 0;
+  const baseVol = state.prevSessionKey === sk ? state.prevCumVol : 0;
+  const cumPV = basePV + tp * vol;
+  const cumVol = baseVol + vol;
+
+  state.lastSessionKey = sk;
+  state.lastCumPV = cumPV;
+  state.lastCumVol = cumVol;
+
+  vwapSeries.update({
+    time: bar.time as UTCTimestamp,
+    value: cumVol > 0 ? cumPV / cumVol : tp,
+  });
+}
+
 function applyLiveBar(
   candleSeries: ISeriesApi<"Candlestick">,
   cvdSeries: ISeriesApi<"Histogram">,
@@ -165,6 +268,8 @@ export function PriceClusterChart({
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const cvdSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const vwapSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const vwapStateRef = useRef<VwapAccumState | null>(null);
   const markersApiRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const didInitialZoomRef = useRef(false);
@@ -172,6 +277,15 @@ export function PriceClusterChart({
   const liveCandleRef = useRef<CandleBar | null>(liveCandle);
   liveCandleRef.current = liveCandle;
   const [venueScope, setVenueScope] = useState<VenueScope>("combined");
+  const [showVwap, setShowVwap] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("sr_show_vwap") !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const showVwapRef = useRef(showVwap);
+  showVwapRef.current = showVwap;
   const [measureMode, setMeasureMode] = useState(false);
   const measureModeRef = useRef(measureMode);
   measureModeRef.current = measureMode;
@@ -344,11 +458,24 @@ export function PriceClusterChart({
       scaleMargins: { top: 0.85, bottom: 0.0 },
     });
 
+    const vwapColor = isLight ? "#d97706" : "#f59e0b";
+    const vwapSeries = chart.addSeries(LineSeries, {
+      color: vwapColor,
+      lineWidth: 2,
+      priceLineVisible: false,
+      lastValueVisible: true,
+      crosshairMarkerVisible: true,
+      title: "VWAP",
+      visible: showVwapRef.current,
+    });
+
     const markersApi = createSeriesMarkers(candleSeries, []);
 
     chartRef.current = chart;
     candleSeriesRef.current = candleSeries;
     cvdSeriesRef.current = cvdSeries;
+    vwapSeriesRef.current = vwapSeries;
+    vwapStateRef.current = null;
     markersApiRef.current = markersApi;
     priceLinesRef.current = [];
     didInitialZoomRef.current = false;
@@ -379,6 +506,8 @@ export function PriceClusterChart({
       priceLinesRef.current = [];
       candleSeriesRef.current = null;
       cvdSeriesRef.current = null;
+      vwapSeriesRef.current = null;
+      vwapStateRef.current = null;
       chartRef.current = null;
       chart.remove();
     };
@@ -389,7 +518,8 @@ export function PriceClusterChart({
     const chart = chartRef.current;
     const candleSeries = candleSeriesRef.current;
     const cvdSeries = cvdSeriesRef.current;
-    if (!chart || !candleSeries || !cvdSeries || candles.length === 0) return;
+    const vwapSeries = vwapSeriesRef.current;
+    if (!chart || !candleSeries || !cvdSeries || !vwapSeries || candles.length === 0) return;
 
     // Guard against stale candles from the previous timeframe during async transitions
     if (candlesInterval && candlesInterval !== interval) return;
@@ -405,6 +535,9 @@ export function PriceClusterChart({
     candleSeries.applyOptions({
       priceFormat: { type: "price", precision, minMove },
     });
+    vwapSeries.applyOptions({
+      priceFormat: { type: "price", precision, minMove },
+    });
 
     candleSeries.setData(
       candles.map((c) => ({
@@ -415,6 +548,10 @@ export function PriceClusterChart({
         close: c.close,
       }))
     );
+
+    const { points: vwapPoints, state: vwapState } = computeVwapSeries(candles, interval);
+    vwapSeries.setData(vwapPoints);
+    vwapStateRef.current = vwapState;
 
     cvdSeries.setData(
       candles.map((c) => ({
@@ -436,6 +573,7 @@ export function PriceClusterChart({
     const latestLive = liveCandleRef.current;
     if (latestLive && latestLive.time >= restLastTime) {
       applyLiveBar(candleSeries, cvdSeries, latestLive, isLight);
+      applyLiveVwap(vwapSeries, latestLive, interval, vwapState);
       lastCandleTimeRef.current = latestLive.time;
     }
 
@@ -571,6 +709,16 @@ export function PriceClusterChart({
     markersApi.setMarkers(markers);
   }, [candles, candlesInterval, filteredLiquidations, interval, theme]);
 
+  // Toggle VWAP visibility in-place without recreating chart or resetting zoom
+  useEffect(() => {
+    try {
+      localStorage.setItem("sr_show_vwap", String(showVwap));
+    } catch {
+      // ignore storage errors
+    }
+    vwapSeriesRef.current?.applyOptions({ visible: showVwap });
+  }, [showVwap]);
+
   // Apply live tick updates in-place via series.update() without resetting zoom or price lines
   useEffect(() => {
     const candleSeries = candleSeriesRef.current;
@@ -579,6 +727,9 @@ export function PriceClusterChart({
     if (lastCandleTimeRef.current === 0 || liveCandle.time < lastCandleTimeRef.current) return;
 
     applyLiveBar(candleSeries, cvdSeries, liveCandle, theme === "light");
+    if (vwapSeriesRef.current && vwapStateRef.current) {
+      applyLiveVwap(vwapSeriesRef.current, liveCandle, interval, vwapStateRef.current);
+    }
     lastCandleTimeRef.current = liveCandle.time;
   }, [liveCandle, interval, symbol, theme]);
 
@@ -739,6 +890,33 @@ export function PriceClusterChart({
               All
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setShowVwap((v) => !v)}
+            className={`panel-subtle flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] font-mono-num transition cursor-pointer ${
+              showVwap
+                ? "hover:bg-[var(--bg-hover)] text-[var(--text-primary)] font-medium"
+                : "text-[var(--text-muted)] opacity-60 hover:opacity-100"
+            }`}
+            title={
+              showVwap
+                ? `Click to hide ${interval === "1d" ? "Monthly" : "Daily"} VWAP`
+                : `Click to show ${interval === "1d" ? "Monthly" : "Daily"} VWAP`
+            }
+          >
+            <span
+              className="w-2.5 h-0.5 rounded-full inline-block"
+              style={{
+                backgroundColor: showVwap
+                  ? theme === "light"
+                    ? "#d97706"
+                    : "#f59e0b"
+                  : "var(--text-muted)",
+              }}
+            />
+            <span className={showVwap ? "" : "line-through"}>VWAP</span>
+          </button>
 
           <button
             onClick={() => {
