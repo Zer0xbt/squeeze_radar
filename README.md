@@ -112,6 +112,11 @@ Both **Short Squeeze Score** (upside forced-buyback risk) and **Long Flush Score
 ```bash
 git clone https://github.com/Zer0xbt/squeeze_radar.git && cd squeeze_radar && (cd backend && $(command -v python3.13 || command -v python3.12 || command -v python3.11 || command -v python3) -m venv .venv && .venv/bin/pip install --upgrade pip && .venv/bin/pip install -r requirements.txt && cp .env.example .env) && (cd frontend && npm install && npm run build) && chmod +x scripts/dev.sh && ./scripts/dev.sh
 ```
+
+**macOS / Linux (if already cloned):**
+```bash
+cd squeeze_radar && (cd backend && $(command -v python3.13 || command -v python3.12 || command -v python3.11 || command -v python3) -m venv .venv && .venv/bin/pip install --upgrade pip && .venv/bin/pip install -r requirements.txt && cp .env.example .env) && (cd frontend && npm install && npm run build) && chmod +x scripts/dev.sh && ./scripts/dev.sh
+```
 Open **http://localhost:5173** (or **http://localhost:8000**).
 
 **Windows (PowerShell):**
