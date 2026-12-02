@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import anyio
 from fastapi import APIRouter, Body, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 
 from app.models.schemas import (
@@ -261,7 +262,8 @@ async def asset_ticker_stream(
         for t in wait_tasks:
             if not t.done():
                 t.cancel()
-        try:
-            await asyncio.wait_for(asyncio.gather(*wait_tasks, return_exceptions=True), timeout=1.0)
-        except (asyncio.TimeoutError, Exception):
-            pass
+        with anyio.CancelScope(shield=True):
+            try:
+                await asyncio.wait_for(asyncio.gather(*wait_tasks, return_exceptions=True), timeout=1.0)
+            except (asyncio.TimeoutError, Exception):
+                pass
