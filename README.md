@@ -8,6 +8,9 @@
 ### Dark Mode
 ![SqueezeRadar AI Dark Mode](docs/screenshots/dark.png)
 
+### Project Walkthrough Deck
+> **[View SqueezeRadar AI — How I Built It (4-Slide PDF)](docs/screenshots/walkthrough.pdf)** — A 2-minute walkthrough covering the 4-venue public data pipeline, three-layer architecture, signal & backtesting pipeline, and trading desk impact.
+
 ---
 
 ## Why SqueezeRadar AI Goes Beyond Standard Coinglass Dashboards
