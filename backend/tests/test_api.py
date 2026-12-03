@@ -859,3 +859,99 @@ def test_okx_recent_liquidation_backfill_and_dedup(monkeypatch):
     agg._queue_bybit_sub("FIGHT")
     assert agg._bybit_liq_queue.qsize() == 1
     assert agg._bybit_liq_queue.get_nowait() == "FIGHT"
+
+
+def test_paginated_deep_oi_and_funding_history_and_stitching(monkeypatch):
+    import asyncio
+    import httpx
+    from app.services.exchanges.aggregator import MarketAggregator, stitch_deep_oi_history
+
+    agg = MarketAggregator()
+    agg.binance._funding_intervals = {"BTCUSDT": 8.0}
+    agg.binance._funding_info_ts = 9e12
+
+    # 1. Paginated Binance funding history (2200 requested -> 3 pages via endTime)
+    bn_calls: list[dict] = []
+
+    async def _mock_bn_get(url: str, params=None):
+        p = dict(params or {})
+        bn_calls.append(p)
+        req = httpx.Request("GET", url, params=p)
+        lim = int(p["limit"])
+        end_ms = int(p.get("endTime", 1796000000000))
+        step_ms = 28_800_000  # 8h
+        # Oldest-first batch ending at end_ms
+        start_ms = end_ms - (lim - 1) * step_ms
+        payload = [
+            {"fundingTime": start_ms + i * step_ms, "fundingRate": "0.0001"}
+            for i in range(lim)
+        ]
+        return httpx.Response(200, request=req, json=payload)
+
+    monkeypatch.setattr(agg.binance.client, "get", _mock_bn_get)
+    fund_2200 = asyncio.run(agg.binance.fetch_funding_history("BTC", limit=2200))
+    assert len(bn_calls) == 3
+    assert len(fund_2200) == 2200
+    assert fund_2200[0]["time"] < fund_2200[-1]["time"]
+
+    # 2. Paginated Bybit OI history (450 requested -> 3 pages via cursor)
+    bb_calls: list[dict] = []
+
+    async def _mock_bb_get(url: str, params=None):
+        p = dict(params or {})
+        bb_calls.append(p)
+        req = httpx.Request("GET", url, params=p)
+        page_idx = len(bb_calls) - 1
+        lim = int(p["limit"])
+        base_sec = 1796000000 - page_idx * 200 * 86400
+        # Bybit returns newest-first
+        rows = [
+            {"timestamp": str((base_sec - i * 86400) * 1000), "openInterest": "50000"}
+            for i in range(lim)
+        ]
+        return httpx.Response(
+            200,
+            request=req,
+            json={
+                "retCode": 0,
+                "result": {
+                    "list": rows,
+                    "nextPageCursor": f"cursor-{page_idx + 1}" if page_idx < 2 else "",
+                },
+            },
+        )
+
+    monkeypatch.setattr(agg.bybit.client, "get", _mock_bb_get)
+    bb_oi = asyncio.run(agg.bybit.fetch_oi_history("BTC", period="1d", limit=450, ref_price=55000.0))
+    assert len(bb_calls) == 3
+    assert len(bb_oi) == 450
+    assert bb_oi[0]["time"] < bb_oi[-1]["time"]
+
+    # 3. Stitching re-prices historical Bybit contracts at historical candle closes & joins cleanly
+    candles = [
+        CandleBar(
+            time=1700000000 + i * 86400,
+            open=100000.0 if i < 5 else 50000.0,
+            high=100000.0 if i < 5 else 50000.0,
+            low=100000.0 if i < 5 else 50000.0,
+            close=100000.0 if i < 5 else 50000.0,
+            volume=1e9,
+        )
+        for i in range(10)
+    ]
+    # Bybit covers all 10 days with 100k BTC contracts (raw oi_usd computed at today's 50k)
+    bybit_10d = [
+        {"time": c.time, "oi_contracts": 100_000.0, "oi_usd": 100_000.0 * 50000.0}
+        for c in candles
+    ]
+    # Binance only has the latest 5 days with 200k BTC contracts (2x Bybit scale)
+    binance_5d = [
+        {"time": c.time, "oi_contracts": 200_000.0, "oi_usd": 200_000.0 * 50000.0}
+        for c in candles[5:]
+    ]
+    stitched = stitch_deep_oi_history(binance_5d, bybit_10d, candles, bybit_scale=1.0, step_sec=86400)
+    assert len(stitched) == 10
+    # Day 0 had $100k BTC price -> 100k * $100k * 2.0 (Binance/Bybit seam ratio) = $20B
+    assert abs(stitched[0]["oi_usd"] - 20_000_000_000.0) < 1e-3
+    # Day 5 (seam) preserves exact Binance $10B value
+    assert abs(stitched[5]["oi_usd"] - 10_000_000_000.0) < 1e-3

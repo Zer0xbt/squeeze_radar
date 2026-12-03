@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Maximize2, Minimize2, RotateCcw, Ruler, X } from "lucide-react";
 import {
+  AreaSeries,
   CandlestickSeries,
   ColorType,
   HistogramSeries,
@@ -8,7 +9,10 @@ import {
   LineStyle,
   createChart,
   createSeriesMarkers,
+  type AreaData,
+  type HistogramData,
   type IChartApi,
+  type IPaneApi,
   type IPriceLine,
   type ISeriesApi,
   type ISeriesMarkersPluginApi,
@@ -16,6 +20,7 @@ import {
   type SeriesMarker,
   type Time,
   type UTCTimestamp,
+  type WhitespaceData,
 } from "lightweight-charts";
 import type {
   CandleBar,
@@ -29,6 +34,18 @@ import type { ThemeMode } from "./TopNav";
 
 export type ChartInterval = "15m" | "1h" | "4h" | "1d";
 type VenueScope = "combined" | "cex" | "dex";
+type OiUnit = "usd" | "coins";
+
+export interface OiHistoryPoint {
+  time: number;
+  oi_contracts: number;
+  oi_usd: number;
+}
+
+export interface FundingHistoryPoint {
+  time: number;
+  funding_pct: number;
+}
 
 interface PriceClusterChartProps {
   symbol: string;
@@ -36,6 +53,8 @@ interface PriceClusterChartProps {
   candlesInterval?: ChartInterval;
   onIntervalChange: (iv: ChartInterval) => void;
   candles: CandleBar[];
+  oiHistory?: OiHistoryPoint[];
+  fundingHistory?: FundingHistoryPoint[];
   liveCandle?: CandleBar | null;
   livePrice?: number | null;
   tickerConnected?: boolean;
@@ -219,6 +238,106 @@ function applyLiveVwap(
   });
 }
 
+function formatCompactCoins(val: number): string {
+  const abs = Math.abs(val);
+  if (abs >= 1e9) return `${(val / 1e9).toFixed(2)}B`;
+  if (abs >= 1e6) return `${(val / 1e6).toFixed(2)}M`;
+  if (abs >= 1e3) return `${(val / 1e3).toFixed(2)}K`;
+  if (abs >= 10) return val.toFixed(1);
+  return val.toFixed(2);
+}
+
+function formatFundingRate(pct: number): string {
+  return `${pct >= 0 ? "+" : ""}${pct.toFixed(4)}%`;
+}
+
+function alignOiToCandles(
+  candles: CandleBar[],
+  oiHistory: OiHistoryPoint[],
+  unit: OiUnit
+): { data: Array<AreaData<UTCTimestamp> | WhitespaceData<UTCTimestamp>>; latest: number | null } {
+  if (candles.length === 0 || oiHistory.length === 0) {
+    return { data: [], latest: null };
+  }
+  const sorted = [...oiHistory].sort((a, b) => a.time - b.time);
+  const firstOiTime = sorted[0].time;
+  const out: Array<AreaData<UTCTimestamp> | WhitespaceData<UTCTimestamp>> = [];
+  let j = 0;
+  let lastVal: number | null = null;
+
+  for (const bar of candles) {
+    while (j + 1 < sorted.length && sorted[j + 1].time <= bar.time + 60) {
+      j += 1;
+    }
+    if (bar.time + 60 < firstOiTime) {
+      out.push({ time: bar.time as UTCTimestamp });
+      continue;
+    }
+    const pt = sorted[j];
+    const v = unit === "usd" ? pt.oi_usd : pt.oi_contracts;
+    if (Number.isFinite(v) && v > 0) {
+      lastVal = v;
+      out.push({ time: bar.time as UTCTimestamp, value: v });
+    } else if (lastVal !== null) {
+      out.push({ time: bar.time as UTCTimestamp, value: lastVal });
+    } else {
+      out.push({ time: bar.time as UTCTimestamp });
+    }
+  }
+  return { data: out, latest: lastVal };
+}
+
+function alignFundingToCandles(
+  candles: CandleBar[],
+  fundingHistory: FundingHistoryPoint[],
+  isLight: boolean
+): { data: Array<HistogramData<UTCTimestamp> | WhitespaceData<UTCTimestamp>>; latest: number | null } {
+  if (candles.length === 0 || fundingHistory.length === 0) {
+    return { data: [], latest: null };
+  }
+  const sorted = [...fundingHistory].sort((a, b) => a.time - b.time);
+  const firstFundTime = sorted[0].time;
+  const posColor = isLight ? "rgba(5, 150, 105, 0.85)" : "rgba(16, 185, 129, 0.88)";
+  const negColor = isLight ? "rgba(225, 29, 72, 0.85)" : "rgba(244, 63, 94, 0.88)";
+  const out: Array<HistogramData<UTCTimestamp> | WhitespaceData<UTCTimestamp>> = [];
+
+  let j = 0;
+  let lastVal: number | null = null;
+
+  for (let i = 0; i < candles.length; i++) {
+    const bar = candles[i];
+    if (bar.time + 60 < firstFundTime) {
+      out.push({ time: bar.time as UTCTimestamp });
+      continue;
+    }
+    const prevTime = i > 0 ? candles[i - 1].time : -Infinity;
+    let sum = 0;
+    let count = 0;
+    while (j < sorted.length && sorted[j].time <= bar.time + 60) {
+      if (sorted[j].time > prevTime + 60) {
+        sum += sorted[j].funding_pct;
+        count += 1;
+      } else {
+        lastVal = sorted[j].funding_pct;
+      }
+      j += 1;
+    }
+    if (count > 0) {
+      lastVal = sum / count;
+    }
+    if (lastVal !== null && Number.isFinite(lastVal)) {
+      out.push({
+        time: bar.time as UTCTimestamp,
+        value: lastVal,
+        color: lastVal >= 0 ? posColor : negColor,
+      });
+    } else {
+      out.push({ time: bar.time as UTCTimestamp });
+    }
+  }
+  return { data: out, latest: lastVal };
+}
+
 function applyLiveBar(
   candleSeries: ISeriesApi<"Candlestick">,
   cvdSeries: ISeriesApi<"Histogram">,
@@ -252,6 +371,8 @@ export function PriceClusterChart({
   candlesInterval,
   onIntervalChange,
   candles,
+  oiHistory = [],
+  fundingHistory = [],
   liveCandle = null,
   livePrice = null,
   tickerConnected = false,
@@ -270,6 +391,12 @@ export function PriceClusterChart({
   const cvdSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const vwapSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const vwapStateRef = useRef<VwapAccumState | null>(null);
+  const oiPaneRef = useRef<IPaneApi<Time> | null>(null);
+  const oiSeriesRef = useRef<ISeriesApi<"Area"> | null>(null);
+  const fundingPaneRef = useRef<IPaneApi<Time> | null>(null);
+  const fundingSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const latestOiValRef = useRef<number | null>(null);
+  const latestFundingValRef = useRef<number | null>(null);
   const markersApiRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const didInitialZoomRef = useRef(false);
@@ -286,6 +413,40 @@ export function PriceClusterChart({
   });
   const showVwapRef = useRef(showVwap);
   showVwapRef.current = showVwap;
+  const [showOi, setShowOi] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("sr_show_oi") !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const [showFunding, setShowFunding] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("sr_show_funding") !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const [oiUnit, setOiUnit] = useState<OiUnit>(() => {
+    try {
+      return localStorage.getItem("sr_oi_unit") === "coins" ? "coins" : "usd";
+    } catch {
+      return "usd";
+    }
+  });
+  const [paneMetrics, setPaneMetrics] = useState<{
+    mainHeight: number;
+    oiTop: number | null;
+    fundingTop: number | null;
+  }>({ mainHeight: 490, oiTop: null, fundingTop: null });
+  const [hoverValues, setHoverValues] = useState<{
+    oi: number | null;
+    funding: number | null;
+  }>({ oi: null, funding: null });
+  const [latestIndicators, setLatestIndicators] = useState<{
+    oi: number | null;
+    funding: number | null;
+  }>({ oi: null, funding: null });
   const [measureMode, setMeasureMode] = useState(false);
   const measureModeRef = useRef(measureMode);
   measureModeRef.current = measureMode;
@@ -295,6 +456,37 @@ export function PriceClusterChart({
   const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
   const [layoutTick, setLayoutTick] = useState(0);
 
+  const syncPaneMetrics = () => {
+    const chart = chartRef.current;
+    const el = containerRef.current;
+    if (!chart || !el) return;
+    const panes = chart.panes();
+    if (panes.length === 0) return;
+    const containerTop = el.getBoundingClientRect().top;
+    const mainH = panes[0].getHeight();
+    let oiTop: number | null = null;
+    let fundingTop: number | null = null;
+    let yAcc = 0;
+    for (let idx = 0; idx < panes.length; idx++) {
+      const p = panes[idx];
+      const paneEl = p.getHTMLElement();
+      const topPos = paneEl
+        ? Math.round(paneEl.getBoundingClientRect().top - containerTop)
+        : yAcc;
+      if (oiPaneRef.current && p === oiPaneRef.current) {
+        oiTop = topPos;
+      } else if (fundingPaneRef.current && p === fundingPaneRef.current) {
+        fundingTop = topPos;
+      }
+      yAcc += p.getHeight();
+    }
+    setPaneMetrics((prev) =>
+      prev.mainHeight === mainH && prev.oiTop === oiTop && prev.fundingTop === fundingTop
+        ? prev
+        : { mainHeight: mainH, oiTop, fundingTop }
+    );
+  };
+
   const clientToMeasurePoint = (clientX: number, clientY: number): MeasurePoint | null => {
     const el = containerRef.current;
     const chart = chartRef.current;
@@ -302,7 +494,8 @@ export function PriceClusterChart({
     if (!el || !chart || !series) return null;
     const rect = el.getBoundingClientRect();
     const x = clientX - rect.left;
-    const y = clientY - rect.top;
+    const mainH = chart.panes()[0]?.getHeight() ?? rect.height;
+    const y = Math.max(0, Math.min(clientY - rect.top, mainH));
     const logical = chart.timeScale().coordinateToLogical(x);
     const price = series.coordinateToPrice(y);
     if (logical === null || price === null) return null;
@@ -418,6 +611,11 @@ export function PriceClusterChart({
         textColor,
         fontFamily: "'JetBrains Mono', monospace",
         fontSize: 11,
+        panes: {
+          enableResize: true,
+          separatorColor: borderColor,
+          separatorHoverColor: isLight ? "rgba(15, 23, 42, 0.14)" : "rgba(255, 255, 255, 0.14)",
+        },
       },
       grid: {
         vertLines: { color: gridColor },
@@ -488,6 +686,7 @@ export function PriceClusterChart({
           height: entry.contentRect.height,
         });
       }
+      requestAnimationFrame(syncPaneMetrics);
       if (measureBoxRef.current) setLayoutTick((t) => t + 1);
     });
     ro.observe(el);
@@ -496,9 +695,29 @@ export function PriceClusterChart({
       if (measureBoxRef.current) setLayoutTick((t) => t + 1);
     };
 
+    const onCrosshairMove = (param: { seriesData: Map<unknown, unknown> }) => {
+      const oiS = oiSeriesRef.current;
+      const fundS = fundingSeriesRef.current;
+      let nextOi: number | null = null;
+      let nextFund: number | null = null;
+      if (oiS) {
+        const d = param.seriesData.get(oiS) as { value?: unknown } | undefined;
+        if (d && typeof d.value === "number") nextOi = d.value;
+      }
+      if (fundS) {
+        const d = param.seriesData.get(fundS) as { value?: unknown } | undefined;
+        if (d && typeof d.value === "number") nextFund = d.value;
+      }
+      setHoverValues((prev) =>
+        prev.oi === nextOi && prev.funding === nextFund ? prev : { oi: nextOi, funding: nextFund }
+      );
+    };
+
     chart.timeScale().subscribeVisibleLogicalRangeChange(onRangeChange);
+    chart.subscribeCrosshairMove(onCrosshairMove);
 
     return () => {
+      chart.unsubscribeCrosshairMove(onCrosshairMove);
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(onRangeChange);
       ro.disconnect();
       markersApi.detach();
@@ -508,6 +727,12 @@ export function PriceClusterChart({
       cvdSeriesRef.current = null;
       vwapSeriesRef.current = null;
       vwapStateRef.current = null;
+      oiPaneRef.current = null;
+      oiSeriesRef.current = null;
+      fundingPaneRef.current = null;
+      fundingSeriesRef.current = null;
+      latestOiValRef.current = null;
+      latestFundingValRef.current = null;
       chartRef.current = null;
       chart.remove();
     };
@@ -709,6 +934,142 @@ export function PriceClusterChart({
     markersApi.setMarkers(markers);
   }, [candles, candlesInterval, filteredLiquidations, interval, theme]);
 
+  // Persist OI & Funding pane toggles and OI unit preference
+  useEffect(() => {
+    try {
+      localStorage.setItem("sr_show_oi", String(showOi));
+      localStorage.setItem("sr_show_funding", String(showFunding));
+      localStorage.setItem("sr_oi_unit", oiUnit);
+    } catch {
+      // ignore storage errors
+    }
+  }, [showOi, showFunding, oiUnit]);
+
+  // Manage synced Coinglass-style Open Interest & Funding Rate sub-panes in-place
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    if (candlesInterval && candlesInterval !== interval) return;
+
+    const isLight = theme === "light";
+    const borderColor = isLight ? "#e2e5ea" : "#27272a";
+
+    // 1. Open Interest Pane (Blue filled area)
+    if (showOi) {
+      if (!oiPaneRef.current || !oiSeriesRef.current) {
+        const oiPane = chart.addPane();
+        const oiSeries = oiPane.addSeries(AreaSeries, {
+          lineColor: isLight ? "#2563eb" : "#3b82f6",
+          topColor: isLight ? "rgba(37, 99, 235, 0.55)" : "rgba(59, 130, 246, 0.78)",
+          bottomColor: isLight ? "rgba(37, 99, 235, 0.14)" : "rgba(37, 99, 235, 0.45)",
+          lineWidth: 2,
+          priceLineVisible: false,
+          lastValueVisible: true,
+          crosshairMarkerVisible: true,
+          priceFormat: {
+            type: "custom",
+            minMove: 0.01,
+            formatter: (v: number) => (oiUnit === "usd" ? formatUsd(v) : formatCompactCoins(v)),
+          },
+        });
+        oiPane.priceScale("right").applyOptions({
+          borderColor,
+          scaleMargins: { top: 0.18, bottom: 0.04 },
+        });
+        oiPaneRef.current = oiPane;
+        oiSeriesRef.current = oiSeries;
+      } else {
+        oiSeriesRef.current.applyOptions({
+          priceFormat: {
+            type: "custom",
+            minMove: 0.01,
+            formatter: (v: number) => (oiUnit === "usd" ? formatUsd(v) : formatCompactCoins(v)),
+          },
+        });
+      }
+      // Keep OI ordered directly below Price (pane 1) when Funding is also open
+      if (oiPaneRef.current.paneIndex() !== 1) {
+        oiPaneRef.current.moveTo(1);
+      }
+      const { data: oiData, latest: oiLatest } = alignOiToCandles(candles, oiHistory, oiUnit);
+      oiSeriesRef.current.setData(oiData);
+      latestOiValRef.current = oiLatest;
+    } else if (oiPaneRef.current) {
+      const idx = oiPaneRef.current.paneIndex();
+      if (idx > 0 && idx < chart.panes().length) {
+        chart.removePane(idx);
+      }
+      oiPaneRef.current = null;
+      oiSeriesRef.current = null;
+      latestOiValRef.current = null;
+    }
+
+    // 2. Funding Rate Pane (Green positive / Red negative zero-baseline histogram)
+    if (showFunding) {
+      if (!fundingPaneRef.current || !fundingSeriesRef.current) {
+        const fundPane = chart.addPane();
+        const fundSeries = fundPane.addSeries(HistogramSeries, {
+          base: 0,
+          priceLineVisible: false,
+          lastValueVisible: true,
+          priceFormat: {
+            type: "custom",
+            minMove: 0.0001,
+            formatter: (v: number) => formatFundingRate(v),
+          },
+        });
+        fundSeries.createPriceLine({
+          price: 0,
+          color: isLight ? "rgba(100, 116, 139, 0.35)" : "rgba(161, 161, 170, 0.3)",
+          lineWidth: 1,
+          lineStyle: LineStyle.Dotted,
+          axisLabelVisible: false,
+          title: "",
+        });
+        fundPane.priceScale("right").applyOptions({
+          borderColor,
+          scaleMargins: { top: 0.18, bottom: 0.1 },
+        });
+        fundingPaneRef.current = fundPane;
+        fundingSeriesRef.current = fundSeries;
+      }
+      const { data: fundData, latest: fundLatest } = alignFundingToCandles(
+        candles,
+        fundingHistory,
+        isLight
+      );
+      fundingSeriesRef.current.setData(fundData);
+      latestFundingValRef.current = fundLatest;
+    } else if (fundingPaneRef.current) {
+      const idx = fundingPaneRef.current.paneIndex();
+      if (idx > 0 && idx < chart.panes().length) {
+        chart.removePane(idx);
+      }
+      fundingPaneRef.current = null;
+      fundingSeriesRef.current = null;
+      latestFundingValRef.current = null;
+    }
+
+    // Rebalance pane proportions so price stays dominant and sub-panes stay crisp
+    const panes = chart.panes();
+    if (panes[0]) {
+      panes[0].setStretchFactor(showOi || showFunding ? 3.4 : 1.0);
+    }
+    if (oiPaneRef.current) {
+      oiPaneRef.current.setStretchFactor(1.0);
+    }
+    if (fundingPaneRef.current) {
+      fundingPaneRef.current.setStretchFactor(0.95);
+    }
+
+    setLatestIndicators({
+      oi: latestOiValRef.current,
+      funding: latestFundingValRef.current,
+    });
+    const rafId = requestAnimationFrame(syncPaneMetrics);
+    return () => cancelAnimationFrame(rafId);
+  }, [showOi, showFunding, oiUnit, oiHistory, fundingHistory, candles, candlesInterval, interval, symbol, theme]);
+
   // Toggle VWAP visibility in-place without recreating chart or resetting zoom
   useEffect(() => {
     try {
@@ -726,9 +1087,33 @@ export function PriceClusterChart({
     if (!liveCandle || !candleSeries || !cvdSeries) return;
     if (lastCandleTimeRef.current === 0 || liveCandle.time < lastCandleTimeRef.current) return;
 
-    applyLiveBar(candleSeries, cvdSeries, liveCandle, theme === "light");
+    const isLight = theme === "light";
+    applyLiveBar(candleSeries, cvdSeries, liveCandle, isLight);
     if (vwapSeriesRef.current && vwapStateRef.current) {
       applyLiveVwap(vwapSeriesRef.current, liveCandle, interval, vwapStateRef.current);
+    }
+    if (liveCandle.time > lastCandleTimeRef.current) {
+      if (oiSeriesRef.current && latestOiValRef.current !== null) {
+        oiSeriesRef.current.update({
+          time: liveCandle.time as UTCTimestamp,
+          value: latestOiValRef.current,
+        });
+      }
+      if (fundingSeriesRef.current && latestFundingValRef.current !== null) {
+        const fVal = latestFundingValRef.current;
+        fundingSeriesRef.current.update({
+          time: liveCandle.time as UTCTimestamp,
+          value: fVal,
+          color:
+            fVal >= 0
+              ? isLight
+                ? "rgba(5, 150, 105, 0.85)"
+                : "rgba(16, 185, 129, 0.88)"
+              : isLight
+                ? "rgba(225, 29, 72, 0.85)"
+                : "rgba(244, 63, 94, 0.88)",
+        });
+      }
     }
     lastCandleTimeRef.current = liveCandle.time;
   }, [liveCandle, interval, symbol, theme]);
@@ -760,10 +1145,11 @@ export function PriceClusterChart({
     const isUp = delta >= 0;
 
     const maxW = Math.max(220, el.clientWidth - 90);
+    const maxMainH = chart.panes()[0]?.getHeight() ?? el.clientHeight;
     const pillLeft = Math.max(8, Math.min(left + width / 2 - 90, maxW - 190));
     const pillTop = isUp
       ? Math.max(8, top - 34)
-      : Math.min(Math.max(8, el.clientHeight - 54), top + height + 8);
+      : Math.min(Math.max(8, maxMainH - 54), top + height + 8);
 
     return {
       left,
@@ -918,6 +1304,60 @@ export function PriceClusterChart({
             <span className={showVwap ? "" : "line-through"}>VWAP</span>
           </button>
 
+          <div className="flex items-center p-0.5 rounded-md panel-subtle font-mono-num text-[11px]">
+            <button
+              type="button"
+              onClick={() => setShowOi((v) => !v)}
+              className={`flex items-center gap-1.5 px-2 py-0.5 rounded transition cursor-pointer ${
+                showOi
+                  ? "bg-[var(--bg-panel)] text-[var(--text-primary)] font-medium shadow-xs"
+                  : "text-[var(--text-muted)] opacity-60 hover:opacity-100"
+              }`}
+              title={showOi ? "Click to hide Open Interest pane" : "Click to show Open Interest pane"}
+            >
+              <span
+                className="w-2 h-2 rounded-xs inline-block"
+                style={{
+                  backgroundColor: showOi
+                    ? theme === "light"
+                      ? "#2563eb"
+                      : "#3b82f6"
+                    : "var(--text-muted)",
+                }}
+              />
+              <span className={showOi ? "" : "line-through"}>OI</span>
+            </button>
+            {showOi && (
+              <button
+                type="button"
+                onClick={() => setOiUnit((u) => (u === "usd" ? "coins" : "usd"))}
+                className="px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition cursor-pointer border-l border-[var(--border-hairline)] ml-0.5"
+                title="Switch Open Interest unit between USD and Coins"
+              >
+                {oiUnit === "usd" ? "USD" : "Coins"}
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowFunding((v) => !v)}
+            className={`panel-subtle flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] font-mono-num transition cursor-pointer ${
+              showFunding
+                ? "hover:bg-[var(--bg-hover)] text-[var(--text-primary)] font-medium"
+                : "text-[var(--text-muted)] opacity-60 hover:opacity-100"
+            }`}
+            title={showFunding ? "Click to hide Funding Rate pane" : "Click to show Funding Rate pane"}
+          >
+            <span
+              className="w-2 h-2 rounded-xs inline-block"
+              style={{
+                backgroundColor: showFunding ? "var(--bull)" : "var(--text-muted)",
+              }}
+            />
+            <span className={showFunding ? "" : "line-through"}>Funding</span>
+          </button>
+
           <button
             onClick={() => {
               setMeasureMode((m) => {
@@ -1005,14 +1445,78 @@ export function PriceClusterChart({
         </div>
       </div>
 
-      <div className="relative">
+      <div className="relative" onPointerUp={() => requestAnimationFrame(syncPaneMetrics)}>
         <div
           ref={containerRef}
-          className={`w-full transition-all ${expanded ? "h-[600px]" : "h-[490px]"}`}
+          className={`w-full ${
+            showOi && showFunding
+              ? expanded
+                ? "h-[850px]"
+                : "h-[730px]"
+              : showOi || showFunding
+                ? expanded
+                  ? "h-[730px]"
+                  : "h-[615px]"
+                : expanded
+                  ? "h-[600px]"
+                  : "h-[490px]"
+          }`}
         />
+        {showOi && paneMetrics.oiTop !== null && (
+          <div
+            className="absolute left-3 z-10 pointer-events-none flex items-center gap-2 text-[10px] font-mono-num px-1.5 py-0.5 rounded"
+            style={{
+              top: paneMetrics.oiTop + 6,
+              backgroundColor: theme === "light" ? "rgba(255,255,255,0.82)" : "rgba(17,17,20,0.82)",
+            }}
+          >
+            <span className="text-[var(--text-muted)]">
+              Open Interest ({oiUnit === "usd" ? "USD" : "Coins"})
+            </span>
+            {(hoverValues.oi ?? latestIndicators.oi) !== null ? (
+              <span
+                className="font-semibold"
+                style={{ color: theme === "light" ? "#2563eb" : "#60a5fa" }}
+              >
+                {oiUnit === "usd"
+                  ? formatUsd((hoverValues.oi ?? latestIndicators.oi)!)
+                  : formatCompactCoins((hoverValues.oi ?? latestIndicators.oi)!)}
+              </span>
+            ) : (
+              <span className="text-[var(--text-muted)]">No history</span>
+            )}
+          </div>
+        )}
+        {showFunding && paneMetrics.fundingTop !== null && (
+          <div
+            className="absolute left-3 z-10 pointer-events-none flex items-center gap-2 text-[10px] font-mono-num px-1.5 py-0.5 rounded"
+            style={{
+              top: paneMetrics.fundingTop + 6,
+              backgroundColor: theme === "light" ? "rgba(255,255,255,0.82)" : "rgba(17,17,20,0.82)",
+            }}
+          >
+            <span className="text-[var(--text-muted)]">Funding Rate (8h)</span>
+            {(hoverValues.funding ?? latestIndicators.funding) !== null ? (
+              <span
+                className="font-semibold"
+                style={{
+                  color:
+                    (hoverValues.funding ?? latestIndicators.funding)! >= 0
+                      ? "var(--bull)"
+                      : "var(--bear)",
+                }}
+              >
+                {formatFundingRate((hoverValues.funding ?? latestIndicators.funding)!)}
+              </span>
+            ) : (
+              <span className="text-[var(--text-muted)]">No history</span>
+            )}
+          </div>
+        )}
         {measureMode && (
           <div
-            className="absolute inset-0 z-10 cursor-crosshair touch-none"
+            className="absolute left-0 right-0 top-0 z-10 cursor-crosshair touch-none"
+            style={{ height: paneMetrics.mainHeight }}
             onPointerDown={(e) => {
               if (e.button !== 0) return;
               const pt = clientToMeasurePoint(e.clientX, e.clientY);
@@ -1048,7 +1552,10 @@ export function PriceClusterChart({
           />
         )}
         {measureOverlay && (
-          <div className="absolute inset-0 z-20 pointer-events-none overflow-hidden">
+          <div
+            className="absolute left-0 right-0 top-0 z-20 pointer-events-none overflow-hidden"
+            style={{ height: paneMetrics.mainHeight }}
+          >
             <div
               className="absolute border"
               style={{

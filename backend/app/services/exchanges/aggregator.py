@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_right
 import hashlib
 import logging
 import time
@@ -33,6 +34,92 @@ from app.services.quant.liquidation import estimate_liquidation_clusters, estima
 from app.services.quant.scorer import compute_squeeze_scores
 
 logger = logging.getLogger(__name__)
+
+
+_INTERVAL_SECONDS: dict[str, int] = {
+    "15m": 900,
+    "1h": 3600,
+    "4h": 14400,
+    "1d": 86400,
+}
+
+_CHART_FUNDING_LIMITS: dict[str, int] = {
+    "15m": 300,
+    "1h": 1000,
+    "4h": 1000,
+    "1d": 3000,
+}
+
+
+def stitch_deep_oi_history(
+    primary_oi: list[dict],
+    bybit_oi: list[dict],
+    candles: list,
+    bybit_scale: float = 1.0,
+    step_sec: int = 3600,
+) -> list[dict]:
+    """Re-price Bybit OI using historical candle closes and smoothly prepend pre-Binance history."""
+    if not bybit_oi:
+        return primary_oi
+
+    c_times = [c.time for c in candles]
+    c_closes = [c.close for c in candles]
+
+    def _px_at(ts: int) -> float:
+        if not c_times:
+            return 0.0
+        idx = bisect_right(c_times, ts) - 1
+        if idx < 0:
+            return c_closes[0]
+        return c_closes[idx]
+
+    scale = bybit_scale if bybit_scale > 0 else 1.0
+    bb_repriced: list[dict] = []
+    for pt in sorted(bybit_oi, key=lambda x: x["time"]):
+        ct = float(pt.get("oi_contracts") or 0.0)
+        px = _px_at(int(pt["time"]))
+        usd = (ct * px * scale) if px > 0 else float(pt.get("oi_usd") or 0.0)
+        bb_repriced.append({"time": int(pt["time"]), "oi_contracts": ct, "oi_usd": usd})
+
+    if not primary_oi:
+        return bb_repriced
+
+    bn_sorted = sorted(primary_oi, key=lambda x: x["time"])
+    bn_start = int(bn_sorted[0]["time"])
+    older_bb = [p for p in bb_repriced if p["time"] < bn_start]
+    if not older_bb:
+        return bn_sorted
+
+    # Compute smooth scale ratio over seam overlap so Binance & Bybit join without a step jump
+    bb_by_time = {p["time"]: p for p in bb_repriced}
+    usd_ratios: list[float] = []
+    ct_ratios: list[float] = []
+    for bn_pt in bn_sorted[:24]:
+        bt = int(bn_pt["time"])
+        match = bb_by_time.get(bt)
+        if match is None:
+            # Find nearest Bybit point within 1 bar
+            best = min(bb_repriced, key=lambda p: abs(p["time"] - bt))
+            if abs(best["time"] - bt) <= max(step_sec, 3600):
+                match = best
+        if match is not None:
+            if match["oi_usd"] > 0 and bn_pt.get("oi_usd", 0) > 0:
+                usd_ratios.append(float(bn_pt["oi_usd"]) / match["oi_usd"])
+            if match["oi_contracts"] > 0 and bn_pt.get("oi_contracts", 0) > 0:
+                ct_ratios.append(float(bn_pt["oi_contracts"]) / match["oi_contracts"])
+
+    usd_mult = float(np.clip(np.median(usd_ratios), 0.2, 8.0)) if usd_ratios else 1.0
+    ct_mult = float(np.clip(np.median(ct_ratios), 0.2, 8.0)) if ct_ratios else usd_mult
+
+    stitched_prefix = [
+        {
+            "time": p["time"],
+            "oi_contracts": p["oi_contracts"] * ct_mult,
+            "oi_usd": p["oi_usd"] * usd_mult,
+        }
+        for p in older_bb
+    ]
+    return [*stitched_prefix, *bn_sorted]
 
 
 def compute_next_gainer_score(
@@ -184,6 +271,7 @@ class MarketAggregator:
         self._backtest_cache: dict[tuple[str, str, float, int], tuple[float, EventBacktestResult]] = {}
         self._ai_cache: dict[tuple[str, str, float, str], tuple[float, AiStrategistThesis]] = {}
         self._funding_cache: dict[str, tuple[float, int, list[dict]]] = {}
+        self._bybit_oi_cache: dict[tuple[str, str], tuple[float, int, list[dict]]] = {}
         self._ls_cache: dict[str, tuple[float, dict]] = {}
 
     async def start(self) -> None:
@@ -322,18 +410,42 @@ class MarketAggregator:
                 return cached
         data: list[dict] = []
         try:
-            data = await self.binance.fetch_funding_history(base, limit=min(1000, limit))
+            data = await self.binance.fetch_funding_history(base, limit=min(3000, limit))
         except Exception:
             data = []
         if not data:
             try:
-                data = await self.bybit.fetch_funding_history(base, limit=min(limit, 200))
+                data = await self.bybit.fetch_funding_history(base, limit=min(limit, 1000))
             except Exception:
                 data = []
         if data:
             self._funding_cache[base] = (now, limit, data)
             return data
         return self._funding_cache.get(base, (0.0, 0, []))[2]
+
+    async def _get_cached_bybit_oi_history(
+        self,
+        base: str,
+        period: str,
+        limit: int,
+        ref_price: float | None = None,
+    ) -> list[dict]:
+        now = time.time()
+        key = (base, period)
+        if key in self._bybit_oi_cache:
+            ts, cached_limit, cached = self._bybit_oi_cache[key]
+            if (now - ts) < 180.0 and cached_limit >= limit:
+                return cached
+        try:
+            data = await self.bybit.fetch_oi_history(
+                base, period=period, limit=limit, ref_price=ref_price
+            )
+            if data:
+                self._bybit_oi_cache[key] = (now, limit, data)
+                return data
+        except Exception as exc:
+            logger.debug("Bybit deep OI history fetch failed for %s (%s): %s", base, period, exc)
+        return self._bybit_oi_cache.get(key, (0.0, 0, []))[2]
 
     async def _fetch_oi_history_with_fallback(
         self,
@@ -584,7 +696,7 @@ class MarketAggregator:
 
         chart_req = self._fetch_klines_with_fallback(b, interval=interval, limit=1000)
         chart_oi_req = self._fetch_oi_history_with_fallback(
-            b, period=interval, limit=200, ref_price=ref_px
+            b, period=interval, limit=500, ref_price=ref_px
         )
         feat_candles_req = (
             self._fetch_klines_with_fallback(b, interval="15m", limit=240)
@@ -606,6 +718,7 @@ class MarketAggregator:
             if need_okx_fund
             else asyncio.sleep(0, result={})
         )
+        fund_limit = _CHART_FUNDING_LIMITS.get(interval, 1000)
         (
             candles_res,
             chart_oi_res,
@@ -621,7 +734,7 @@ class MarketAggregator:
             chart_oi_req,
             feat_candles_req,
             feat_oi_req,
-            self._get_cached_funding_history(b, limit=80),
+            self._get_cached_funding_history(b, limit=fund_limit),
             self._get_cached_ls_ratios(b, limit=48),
             self._fetch_orderbook_with_fallback(b, limit=500),
             bn_oi_req,
@@ -645,8 +758,21 @@ class MarketAggregator:
         bn_oi_map = bn_oi_res if isinstance(bn_oi_res, dict) else {}
         okx_fund_map = okx_fund_res if isinstance(okx_fund_res, dict) else {}
 
-        # Enrich Tier-1 Binance OI and OKX funding on-demand before scoring & caching
+        # Extend Binance's 30-day OI cap using paginated Bybit OI (re-priced at historical candle closes)
         spec = get_spec(b)
+        step_sec = _INTERVAL_SECONDS.get(interval, 3600)
+        if len(candles) >= 120 and (
+            not chart_oi_hist or int(chart_oi_hist[0]["time"]) > candles[0].time + step_sec * 12
+        ):
+            bb_deep_oi = await self._get_cached_bybit_oi_history(
+                b, period=interval, limit=min(len(candles), 1000), ref_price=ref_px
+            )
+            if bb_deep_oi:
+                chart_oi_hist = stitch_deep_oi_history(
+                    chart_oi_hist, bb_deep_oi, candles, bybit_scale=spec.bybit_scale, step_sec=step_sec
+                )
+
+        # Enrich Tier-1 Binance OI and OKX funding on-demand before scoring & caching
         for v in venues:
             if v.venue == "binance" and v.open_interest_usd <= 0:
                 if b in bn_oi_map and v.mark_price > 0:
@@ -670,7 +796,10 @@ class MarketAggregator:
         )
 
         ob_summary = summarize_orderbook(ob_raw, price)
-        features = extract_quant_features(venues, feat_candles, oi_hist, fund_hist, ls_ratios, scoring_clusters)
+        # Keep scoring funding window standardized to trailing 80 settlements across all chart timeframes
+        features = extract_quant_features(
+            venues, feat_candles, oi_hist, fund_hist[-80:], ls_ratios, scoring_clusters
+        )
         short_score, long_score, brk_short, brk_long = compute_squeeze_scores(features, ob_summary)
 
         if short_score >= long_score + 6.0 and short_score >= 32.0:

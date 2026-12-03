@@ -271,17 +271,44 @@ class BybitLinearClient:
         limit: int = 96,
         ref_price: float | None = None,
     ) -> list[dict]:
-        """Fetch historical Open Interest from Bybit v5 linear market with exact contract scaling."""
+        """Fetch historical Open Interest from Bybit v5 linear market with pagination & contract scaling."""
         spec = get_spec(base)
         bb_period = BYBIT_OI_INTERVAL_MAP.get(period, "15min")
-        r = await self.client.get(
-            f"{BYBIT_API}/v5/market/open-interest",
-            params={"category": "linear", "symbol": spec.bybit, "intervalTime": bb_period, "limit": min(limit, 200)},
-        )
-        if r.status_code != 200 or r.json().get("retCode") != 0:
-            return []
-        rows = list(reversed(r.json().get("result", {}).get("list", [])))
-        if not rows:
+        target = max(1, min(limit, 1000))
+        max_pages = max(1, (target + 199) // 200)
+
+        rows_by_ts: dict[int, float] = {}
+        cursor: str | None = None
+        for _ in range(max_pages):
+            remaining = target - len(rows_by_ts)
+            if remaining <= 0:
+                break
+            page_limit = min(200, remaining)
+            params: dict[str, str | int] = {
+                "category": "linear",
+                "symbol": spec.bybit,
+                "intervalTime": bb_period,
+                "limit": page_limit,
+            }
+            if cursor:
+                params["cursor"] = cursor
+            r = await self.client.get(f"{BYBIT_API}/v5/market/open-interest", params=params)
+            if r.status_code != 200 or r.json().get("retCode") != 0:
+                break
+            res = r.json().get("result", {})
+            batch = res.get("list", [])
+            if not batch:
+                break
+            prev_count = len(rows_by_ts)
+            for item in batch:
+                ts = int(int(item["timestamp"]) // 1000)
+                rows_by_ts[ts] = float(item.get("openInterest") or 0.0)
+            next_cursor = res.get("nextPageCursor") or ""
+            if not next_cursor or next_cursor == cursor or len(rows_by_ts) == prev_count or len(batch) < page_limit:
+                break
+            cursor = next_cursor
+
+        if not rows_by_ts:
             return []
 
         if ref_price is not None and ref_price > 0:
@@ -301,36 +328,58 @@ class BybitLinearClient:
         if raw_contract_price <= 0:
             return []
 
-        out: list[dict] = []
-        for item in rows:
-            oi_val = float(item.get("openInterest") or 0.0)
-            out.append(
-                {
-                    "time": int(int(item["timestamp"]) // 1000),
-                    "oi_contracts": oi_val,
-                    "oi_usd": oi_val * raw_contract_price,
-                }
-            )
-        return out
+        sorted_ts = sorted(rows_by_ts.keys())[-target:]
+        return [
+            {
+                "time": ts,
+                "oi_contracts": rows_by_ts[ts],
+                "oi_usd": rows_by_ts[ts] * raw_contract_price,
+            }
+            for ts in sorted_ts
+        ]
 
     async def fetch_funding_history(self, base: str, limit: int = 60) -> list[dict]:
         """Fetch historical funding rates from Bybit v5 linear market normalized to 8h %."""
         spec = get_spec(base)
         await self._ensure_funding_intervals()
-        r = await self.client.get(
-            f"{BYBIT_API}/v5/market/funding/history",
-            params={"category": "linear", "symbol": spec.bybit, "limit": min(limit, 200)},
-        )
-        if r.status_code != 200 or r.json().get("retCode") != 0:
-            return []
-        rows = list(reversed(r.json().get("result", {}).get("list", [])))
-        return [
-            {
-                "time": int(int(item["fundingRateTimestamp"]) // 1000),
-                "funding_pct": self._norm_8h(float(item.get("fundingRate") or 0.0), spec.bybit),
+        target = max(1, min(limit, 1000))
+        max_pages = max(1, (target + 199) // 200)
+        all_by_ts: dict[int, float] = {}
+        end_time_ms: int | None = None
+
+        for _ in range(max_pages):
+            remaining = target - len(all_by_ts)
+            if remaining <= 0:
+                break
+            page_limit = min(200, remaining)
+            params: dict[str, str | int] = {
+                "category": "linear",
+                "symbol": spec.bybit,
+                "limit": page_limit,
             }
-            for item in rows
-        ]
+            if end_time_ms is not None:
+                params["endTime"] = end_time_ms
+            r = await self.client.get(f"{BYBIT_API}/v5/market/funding/history", params=params)
+            if r.status_code != 200 or r.json().get("retCode") != 0:
+                break
+            batch = r.json().get("result", {}).get("list", [])
+            if not batch:
+                break
+            earliest_ms: int | None = None
+            for item in batch:
+                ft_ms = int(item["fundingRateTimestamp"])
+                ts = ft_ms // 1000
+                all_by_ts[ts] = self._norm_8h(float(item.get("fundingRate") or 0.0), spec.bybit)
+                if earliest_ms is None or ft_ms < earliest_ms:
+                    earliest_ms = ft_ms
+            if len(batch) < page_limit or earliest_ms is None:
+                break
+            end_time_ms = earliest_ms - 1000
+
+        return [
+            {"time": ts, "funding_pct": all_by_ts[ts]}
+            for ts in sorted(all_by_ts.keys())
+        ][-target:]
 
 
 async def stream_bybit_liquidations(

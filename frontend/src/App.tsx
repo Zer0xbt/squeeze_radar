@@ -345,6 +345,8 @@ export default function App() {
                           setInterval(iv);
                         }}
                         candles={detail.candles}
+                        oiHistory={detail.oi_history}
+                        fundingHistory={detail.funding_history}
                         liveCandle={tickerMatchesDetail ? liveCandle : null}
                         livePrice={activeDetailLivePrice}
                         tickerConnected={tickerMatchesDetail ? tickerConnected : false}

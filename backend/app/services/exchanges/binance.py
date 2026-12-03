@@ -276,19 +276,41 @@ class BinanceFuturesClient:
         await self._ensure_funding_intervals()
         if self._is_rate_limited():
             return []
-        r = await self.client.get(
-            f"{BINANCE_FAPI}/fapi/v1/fundingRate",
-            params={"symbol": spec.binance, "limit": limit},
-        )
-        if self._check_rate_limit(r) or r.status_code != 200:
-            return []
+
+        target = max(1, min(limit, 3000))
+        all_by_time: dict[int, float] = {}
+        end_time_ms: int | None = None
+        max_pages = max(1, (target + 999) // 1000)
+
+        for _ in range(max_pages):
+            remaining = target - len(all_by_time)
+            if remaining <= 0:
+                break
+            page_limit = min(1000, remaining)
+            params: dict[str, str | int] = {"symbol": spec.binance, "limit": page_limit}
+            if end_time_ms is not None:
+                params["endTime"] = end_time_ms
+            r = await self.client.get(f"{BINANCE_FAPI}/fapi/v1/fundingRate", params=params)
+            if self._check_rate_limit(r) or r.status_code != 200:
+                break
+            batch = r.json()
+            if not isinstance(batch, list) or not batch:
+                break
+            earliest_ms: int | None = None
+            for item in batch:
+                ft_ms = int(item["fundingTime"])
+                ts = ft_ms // 1000
+                all_by_time[ts] = self._norm_8h(float(item["fundingRate"]), spec.binance)
+                if earliest_ms is None or ft_ms < earliest_ms:
+                    earliest_ms = ft_ms
+            if len(batch) < page_limit or earliest_ms is None:
+                break
+            end_time_ms = earliest_ms - 1000
+
         return [
-            {
-                "time": int(item["fundingTime"] // 1000),
-                "funding_pct": self._norm_8h(float(item["fundingRate"]), spec.binance),
-            }
-            for item in r.json()
-        ]
+            {"time": ts, "funding_pct": all_by_time[ts]}
+            for ts in sorted(all_by_time.keys())
+        ][-target:]
 
     async def fetch_long_short_ratios(self, base: str, period: str = "15m", limit: int = 48) -> dict:
         if self._is_rate_limited():
